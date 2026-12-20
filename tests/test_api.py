@@ -10,6 +10,53 @@ from routing.services.errors import ExternalServiceError, FuelDataUnavailableErr
 class RouteOptimizationApiTests(APITestCase):
     url = "/api/v1/route/optimize/"
 
+    @patch("routing.api.views.RouteOptimizationView.fuel_station_provider_class")
+    @patch("routing.api.views.RouteOptimizationView.route_service_class")
+    @patch("routing.api.views.RouteOptimizationView.geocoding_service_class")
+    def test_new_york_to_boston_route_needs_no_station_batch(
+        self,
+        geocoder_class: Mock,
+        route_class: Mock,
+        station_provider_class: Mock,
+    ) -> None:
+        geocoder_class.return_value.geocode.side_effect = [
+            GeoPoint(Decimal("40.7128"), Decimal("-74.0060")),
+            GeoPoint(Decimal("42.3601"), Decimal("-71.0589")),
+        ]
+        route_class.return_value.calculate_route.return_value = RouteResult(
+            distance_meters=Decimal("346410"),
+            duration_seconds=Decimal("18000"),
+            geometry={
+                "type": "LineString",
+                "coordinates": [
+                    [-74.0060, 40.7128],
+                    [-71.0589, 42.3601],
+                ],
+            },
+        )
+
+        response = self.client.post(
+            self.url,
+            {
+                "start_location": "New York, NY, USA",
+                "destination": "Boston, MA, USA",
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(response.data["success"])
+        self.assertEqual(response.data["fuel_stops"], [])
+        self.assertEqual(response.data["route"]["distance_miles"], 215.25)
+        self.assertEqual(
+            response.data["route"]["geometry"]["coordinates"],
+            [
+                [-74.0060, 40.7128],
+                [-71.0589, 42.3601],
+            ],
+        )
+        station_provider_class.assert_not_called()
+
     def test_invalid_request_is_rejected_without_calling_services(self) -> None:
         response = self.client.post(
             self.url,
@@ -118,7 +165,10 @@ class RouteOptimizationApiTests(APITestCase):
         route_class.return_value.calculate_route.return_value = RouteResult(
             distance_meters=Decimal("1000000"),
             duration_seconds=Decimal("20000"),
-            geometry={"type": "LineString", "coordinates": []},
+            geometry={
+                "type": "LineString",
+                "coordinates": [[-96.7970, 32.7767], [-97.7431, 30.2672]],
+            },
         )
 
         response = self.client.post(
@@ -132,4 +182,14 @@ class RouteOptimizationApiTests(APITestCase):
             response.data["error"]["code"],
             "station_coordinates_unavailable",
         )
+        self.assertEqual(
+            response.data["error"]["message"],
+            "No fuel-station coordinates are verified. Fuel recommendations "
+            "are withheld until station locations have been verified.",
+        )
+        self.assertIn("geocode_fuel_stations --batch-size 1", response.data["error"]["next_step"])
         self.assertIn("route", response.data)
+        self.assertEqual(
+            response.data["route"]["geometry"]["coordinates"],
+            [[-96.7970, 32.7767], [-97.7431, 30.2672]],
+        )

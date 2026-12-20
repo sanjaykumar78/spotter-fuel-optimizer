@@ -107,14 +107,15 @@ class RouteServiceTests(SimpleTestCase):
     ) -> None:
         cache.get.return_value = None
         response = Mock()
+        geometry = {
+            "type": "LineString",
+            "coordinates": [[-74.0, 40.7], [-73.9, 40.8]],
+        }
         response.json.return_value = {
             "features": [
                 {
                     "properties": {"summary": {"distance": 1609.344, "duration": 600}},
-                    "geometry": {
-                        "type": "LineString",
-                        "coordinates": [[-74.0, 40.7], [-73.9, 40.8]],
-                    },
+                    "geometry": geometry,
                 }
             ]
         }
@@ -127,8 +128,12 @@ class RouteServiceTests(SimpleTestCase):
 
         self.assertEqual(result.distance_meters, Decimal("1609.344"))
         self.assertEqual(result.duration_seconds, Decimal("600"))
-        self.assertEqual(result.geometry["type"], "LineString")
+        self.assertEqual(result.geometry, geometry)
         post.assert_called_once()
+        self.assertEqual(
+            post.call_args.kwargs["json"]["coordinates"],
+            [[-74.0, 40.7], [-73.9, 40.8]],
+        )
         self.assertEqual(post.call_args.kwargs["timeout"], 10.0)
         cache.set.assert_called_once()
 

@@ -88,6 +88,10 @@ class FuelOptimizerTests(SimpleTestCase):
         )
         self.assertEqual(result.total_gallons_consumed, Decimal("120"))
         self.assertEqual(result.total_gallons_purchased, Decimal("70.00000000"))
+        self.assertEqual(
+            [stop.gallons_purchased for stop in result.stops],
+            [Decimal("40.00000000"), Decimal("30.00000000")],
+        )
 
         leg_positions = [
             Decimal("0"),
@@ -172,3 +176,27 @@ class FuelOptimizerTests(SimpleTestCase):
         self.assertEqual(result.total_gallons_consumed, Decimal("25"))
         self.assertEqual(result.total_gallons_purchased, Decimal("0"))
         self.assertEqual(result.total_cost_usd, Decimal("0"))
+
+    def test_full_starting_tank_covers_exact_configured_maximum_range(self) -> None:
+        result = self.optimizer.optimize(
+            route_distance_miles=Decimal("500"),
+            stations=[],
+            vehicle=self.vehicle,
+            initial_fuel_gallons=Decimal("50"),
+        )
+
+        self.assertEqual(result.route_gallons_consumed, Decimal("50"))
+        self.assertEqual(result.total_gallons_purchased, Decimal("0"))
+        self.assertEqual(result.remaining_fuel_gallons, Decimal("0"))
+        self.assertEqual(result.total_cost_usd, Decimal("0"))
+
+    def test_destination_beyond_maximum_range_without_stations_is_unreachable(
+        self,
+    ) -> None:
+        with self.assertRaises(UnreachableRouteError):
+            self.optimizer.optimize(
+                route_distance_miles=Decimal("501"),
+                stations=[],
+                vehicle=self.vehicle,
+                initial_fuel_gallons=Decimal("50"),
+            )

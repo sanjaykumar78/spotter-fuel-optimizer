@@ -11,7 +11,12 @@ from routing.services.distance_calculator import (
     meters_to_miles,
     seconds_to_minutes,
 )
-from routing.services.errors import ServiceError
+from routing.services.errors import (
+    NoStationsNearRouteError,
+    ServiceError,
+    StationCoordinatesUnavailableError,
+    UnreachableRouteError,
+)
 from routing.services.fuel_optimizer import FuelOptimizer
 from routing.services.fuel_station_service import DatabaseFuelStationProvider
 from routing.services.geocoding import NominatimGeocodingService
@@ -61,9 +66,26 @@ class RouteOptimizationView(APIView):
                 initial_fuel_gallons=initial_fuel,
             )
         except ServiceError as exc:
+            error = {"code": exc.code, "message": str(exc)}
+            if isinstance(exc, StationCoordinatesUnavailableError):
+                error["next_step"] = (
+                    "Verify stations in small batches with "
+                    "`python manage.py geocode_fuel_stations --batch-size 1`, "
+                    "then retry the route."
+                )
+            elif isinstance(exc, NoStationsNearRouteError):
+                error["next_step"] = (
+                    "Verify priced stations within the configured route "
+                    "buffer, then retry."
+                )
+            elif isinstance(exc, UnreachableRouteError):
+                error["next_step"] = (
+                    "Verify additional priced stations along the route or "
+                    "review the vehicle range and starting fuel."
+                )
             response_data = {
                 "success": False,
-                "error": {"code": exc.code, "message": str(exc)},
+                "error": error,
             }
             if route is not None:
                 response_data["route"] = self._route_payload(route)
@@ -81,6 +103,11 @@ class RouteOptimizationView(APIView):
                 "latitude": str(stop.station.station.latitude),
                 "longitude": str(stop.station.station.longitude),
                 "coordinates_verified": stop.station.station.coordinates_verified,
+                "geocoding_provider": stop.station.station.geocoding_provider,
+                "geocoding_source": stop.station.station.geocoding_source,
+                "geocoding_attribution": (
+                    stop.station.station.geocoding_attribution
+                ),
                 "route_position_miles": self._number(
                     stop.station.route_position_miles,
                     Decimal("0.01"),

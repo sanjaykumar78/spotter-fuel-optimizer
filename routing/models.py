@@ -3,6 +3,12 @@ from django.db.models import Q
 
 
 class FuelStation(models.Model):
+    class GeocodingStatus(models.TextChoices):
+        PENDING = "pending", "Pending"
+        VERIFIED = "verified", "Verified"
+        UNVERIFIED = "unverified", "Unverified"
+        FAILED = "failed", "Failed"
+
     opis_truckstop_id = models.CharField(max_length=64)
     truckstop_name = models.CharField(max_length=255)
     address = models.CharField(max_length=255)
@@ -22,6 +28,27 @@ class FuelStation(models.Model):
     )
     coordinates_verified = models.BooleanField(default=False)
     coordinate_source = models.CharField(max_length=255, blank=True)
+    geocoding_status = models.CharField(
+        max_length=16,
+        choices=GeocodingStatus.choices,
+        default=GeocodingStatus.PENDING,
+    )
+    geocoding_provider = models.CharField(max_length=64, blank=True)
+    geocoding_place_id = models.CharField(max_length=255, blank=True)
+    geocoding_formatted_address = models.CharField(max_length=512, blank=True)
+    geocoding_source = models.CharField(max_length=100, blank=True)
+    geocoding_matched_name = models.CharField(max_length=255, blank=True)
+    geocoding_match_type = models.CharField(max_length=64, blank=True)
+    geocoding_result_type = models.CharField(max_length=64, blank=True)
+    geocoding_attribution = models.CharField(max_length=255, blank=True)
+    geocoding_confidence = models.DecimalField(
+        max_digits=4,
+        decimal_places=3,
+        null=True,
+        blank=True,
+    )
+    geocoding_updated_at = models.DateTimeField(null=True, blank=True)
+    geocoding_error = models.TextField(blank=True)
 
     class Meta:
         constraints = [
@@ -56,14 +83,29 @@ class FuelStation(models.Model):
             ),
             models.CheckConstraint(
                 condition=(
-                    Q(coordinates_verified=False)
+                    (
+                        Q(coordinates_verified=False)
+                        & ~Q(geocoding_status="verified")
+                    )
                     | (
-                        Q(latitude__isnull=False)
+                        Q(coordinates_verified=True)
+                        & Q(geocoding_status="verified")
+                        & Q(latitude__isnull=False)
                         & Q(longitude__isnull=False)
                         & ~Q(coordinate_source="")
                     )
                 ),
                 name="fuelstation_verified_coords",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(geocoding_confidence__isnull=True)
+                    | Q(
+                        geocoding_confidence__gte=0,
+                        geocoding_confidence__lte=1,
+                    )
+                ),
+                name="fuelstation_geocode_confidence",
             ),
         ]
         indexes = [

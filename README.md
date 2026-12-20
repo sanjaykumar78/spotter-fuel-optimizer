@@ -8,22 +8,19 @@ Nominatim for geocoding. SQLite is the local development database.
 
 The assessment CSV is imported into `FuelStation` and `FuelPrice` records with
 `python manage.py import_fuel_data`. Route geocoding and OpenRouteService
-directions are implemented. The CSV has no station coordinates, and all
-imported station coordinate fields are currently null and unverified.
-Consequently, a trip requiring refuelling returns an explicit HTTP 503 with
-the calculated route but no recommended stops until station coordinates are
-verified. No station is bulk-geocoded and no coordinates are fabricated.
-Trips fully covered by the configured starting fuel can return with zero
-stops, without needing station coordinates.
+directions are implemented. The CSV has no station coordinates; use the
+separate, rate-limited Geoapify station-geocoding command to populate and
+verify locations. Until stations are verified, a trip needing refuelling
+returns HTTP 503 with the calculated route and no recommendations. No
+coordinates are fabricated. Trips fully covered by the configured starting
+fuel can return with zero stops without needing station coordinates.
 
 The geocoding and route clients are implemented with request timeouts, response
 validation, explicit upstream/configuration errors, and API-key configuration.
-Only one OpenRouteService directions request is made per valid request. The
-Nominatim client restricts search to the US, caches successful lookups for 24
-hours, and enforces a one-request-per-second interval within a process. For
-multi-worker production deployments, use a shared rate limiter or a hosted
-geocoder that supports the expected traffic. Follow the public Nominatim and
-OpenStreetMap attribution and usage policies.
+Only one OpenRouteService directions request is made per valid request.
+Nominatim is used only for the route's start and destination. Station
+geocoding uses Geoapify; do not bulk-geocode station data through public
+Nominatim.
 
 ## Fuel dataset import
 
@@ -49,6 +46,83 @@ Fuel prices are unique by station profile, Rack ID, and numeric retail price.
 Repeated rows with that exact key are counted as skipped duplicates; distinct
 Rack IDs or prices remain separate records. Re-running the importer does not
 create duplicates or update existing prices.
+
+## Fuel-station geocoding
+
+Station geocoding is a separate, explicitly bounded management command. It
+uses the Geoapify Geocoding API, not public Nominatim. Geoapify currently
+documents a free-plan allowance of 3,000 geocoding requests per day and up to
+5 requests per second; this application defaults to a 0.25-second interval
+and limits each command invocation to 1,000 stations (5 by default). The API
+key and account quota are managed by Geoapify; a simple geocoding request
+normally costs one credit. The 6,967 station profiles in this CSV therefore
+require at least three daily quota windows if each needs a distinct request,
+plus any retries. The application limits each batch, but does not track the
+account-wide daily quota. Check current details in the
+[pricing and limits](https://www.geoapify.com/pricing/) before processing data.
+
+Set `GEOAPIFY_API_KEY` in `.env`, import the dataset, then start with a small
+batch:
+
+```powershell
+python manage.py migrate
+python manage.py import_fuel_data
+python manage.py geocode_fuel_stations --batch-size 1
+```
+
+`--batch-size` is an alias for `--limit`; both default to 5 and accept at most
+1,000 per invocation. Queries include the station name, normalized address,
+city, and state. Up to five results are evaluated so a matching station is not
+missed simply because the provider's first result is a city or road. Candidate
+names are normalized for case, punctuation, and diacritics before exact
+comparison; this is deliberately not fuzzy matching.
+
+Each result stores coordinates, provider place ID, formatted address,
+confidence, provider match/result types, matched name, provider data source,
+attribution, timestamp, status, and any reason it was not verified. A station
+is marked verified only when its coordinates are valid, country/state/city and
+normalized station name match the imported record, the provider reports a
+full-match building/amenity with confidence at least 0.8, and source
+attribution is present. Other results remain unverified and are excluded from
+route optimization.
+
+Network timeouts and connection failures are retried up to three total
+attempts with bounded backoff. HTTP 408, 429, and 5xx responses are also retried; `Retry-After` values in
+seconds or HTTP-date form are honored up to 30 seconds. Other HTTP errors are
+reported without retrying. When retries are exhausted, the command marks the
+station failed and stops that batch; failed stations remain eligible for
+`--retry-failed`. A failed retry preserves any previous candidate coordinate
+and geocoding metadata, and already verified stations are not overwritten.
+Retry failed or ambiguous records after review:
+
+```powershell
+python manage.py geocode_fuel_stations --retry-failed --limit 25
+```
+
+To retry exactly one failed/unverified OPIS station profile, supply its
+`--station-id` together with `--retry-failed`. The command errors if the ID
+matches zero or multiple eligible profiles:
+
+```powershell
+python manage.py geocode_fuel_stations --retry-failed --station-id 68542
+```
+
+That option retries only failed or unverified records and bypasses cached
+results. To process pending records gradually, run sequential batches, for
+example `--batch-size 500`, and monitor usage in the Geoapify dashboard. Keep total
+requests within the account's daily quota, do not run overlapping batch
+commands, and account for retries when budgeting requests. The command stops
+on an upstream/configuration error rather than continuing to issue requests.
+Monitor the account's daily usage because quotas are account-wide and are not
+enforced by this application.
+No database prices or station identifiers are changed.
+
+`GEOAPIFY_API_KEY` is required for station batches. The route endpoint still
+requires `NOMINATIM_USER_AGENT` for start/destination geocoding and `ORS_API_KEY`
+for directions. Station matching continues to use the configurable
+`FUEL_STATION_ROUTE_BUFFER_MILES` corridor. Fuel-stop responses include
+geocoding attribution so API consumers can display it as required by their
+provider/data-source terms.
 
 ### Inspected assessment CSV
 
@@ -108,6 +182,13 @@ Edit `.env` and set:
 - `NOMINATIM_USER_AGENT`: an identifiable application name and a valid contact
   address. The public Nominatim endpoint should not be used for high-volume
   production workloads.
+- `GEOAPIFY_API_KEY`: Geoapify API key for the bounded station-geocoding
+  command; set account quota/usage alerts before production batches.
+- `GEOAPIFY_BASE_URL`: Geoapify geocoding endpoint; defaults to
+  `https://api.geoapify.com/v1/geocode/search`.
+- `GEOAPIFY_MIN_INTERVAL_SECONDS`: minimum time between station-geocoding
+  requests; defaults to 0.25 seconds and cannot be configured below 0.2
+  seconds (five requests/second).
 - `EXTERNAL_API_TIMEOUT_SECONDS`: timeout applied to external HTTP requests.
 - `NOMINATIM_MIN_INTERVAL_SECONDS`: minimum time between Nominatim requests.
 - `VEHICLE_MAXIMUM_RANGE_MILES`, `VEHICLE_MILEAGE_MPG`, and
@@ -149,6 +230,11 @@ Request:
 Nominatim searches are restricted to the USA and must include verifiable US
 country metadata.
 
+The route comes directly from OpenRouteService: its distance and duration are
+converted for display, and its GeoJSON geometry is returned unchanged. The
+route client sends coordinates in `[longitude, latitude]` order. Tests mock
+the upstream response; they do not prove live provider availability.
+
 The response contains route distance, duration and GeoJSON geometry; vehicle
 settings; route and estimated total fuel consumption; gallons purchased and
 remaining; total estimated USD cost; and stop details including the station ID,
@@ -156,12 +242,45 @@ name, address, Rack ID, verified coordinates, price, purchase quantity and
 estimated stop cost. Financial values are returned as decimal strings.
 Responses also include the optimizer description, assumptions and warnings.
 
-At present, any trip needing a fuel stop returns HTTP 503
-`station_coordinates_unavailable`. The successfully calculated route is
-included in the error response. No fuel stop is returned until station
-coordinates have been verified and associated with the imported records.
-For a route covered by starting fuel, the API can return zero stops; its cost
-covers only new en-route purchases, not the pre-paid starting fuel.
+If there are no verified, priced stations, a trip needing a fuel stop returns
+HTTP 503 `station_coordinates_unavailable`, including the calculated route.
+Use `geocode_fuel_stations` to populate station locations before requesting
+fuel stops. For a route covered by starting fuel, the API can return zero
+stops; its cost covers only new en-route purchases, not the pre-paid starting
+fuel.
+
+When station coordinates are unavailable, the response includes an actionable
+`error.next_step`. Error response excerpt (the complete response also contains
+the calculated route, with actual distance, duration and GeoJSON from the
+routing request):
+
+```json
+{
+  "success": false,
+  "error": {
+    "code": "station_coordinates_unavailable",
+    "message": "No fuel-station coordinates are verified. Fuel recommendations are withheld until station locations have been verified.",
+    "next_step": "Verify stations in small batches with `python manage.py geocode_fuel_stations --batch-size 1`, then retry the route."
+  }
+}
+```
+
+Postman: start Django with `python manage.py runserver`; create a `POST`
+request to `http://127.0.0.1:8000/api/v1/route/optimize/`; select **Body →
+raw → JSON** and send:
+
+```json
+{
+  "start_location": "New York, NY, USA",
+  "destination": "Chicago, IL, USA",
+  "initial_fuel_gallons": "50"
+}
+```
+
+For a complete live request, configure `NOMINATIM_USER_AGENT` and `ORS_API_KEY`
+in `.env`. With no verified stations, expect HTTP 503 with the route and the
+actionable error above; no fuel recommendation is fabricated. A shorter trip
+that fits the configured starting fuel can return HTTP 200 with no fuel stops.
 
 The optimizer uses a continuous-refuelling greedy strategy: at each station it
 buys only enough to reach the next cheaper reachable station, otherwise it
@@ -178,16 +297,22 @@ Assumptions and limitations:
 - All imported retail price records are treated as interchangeable fuel. The
   dataset does not identify fuel grade, station operating status, or a price
   observation timestamp; the API warns that prices may be stale.
-- Only stations with both coordinates and `coordinates_verified=True` plus a
-  coordinate source are considered. No station geocoding is performed by this
-  endpoint, and the assessment CSV currently has no verified coordinates.
-- Geocoding and routing require `NOMINATIM_USER_AGENT` and `ORS_API_KEY`.
-  `ORS_BASE_URL` selects the routing service base URL. Responses are cached
-  where appropriate, and external calls have timeouts. API keys are read from
-  `.env` and are never included in responses.
+- Only stations with both coordinates, `geocoding_status="verified"`,
+  `coordinates_verified=True`, and a coordinate source are considered.
+- Geoapify verification is conservative. Ambiguous results remain unverified
+  and require review/retry; address geocoding alone cannot independently
+  guarantee that a business still operates at that address.
+- Route geocoding and routing require `NOMINATIM_USER_AGENT` and `ORS_API_KEY`.
+  Station batches require `GEOAPIFY_API_KEY`. `ORS_BASE_URL` selects the
+  routing service base URL. Responses are cached where appropriate, and
+  external calls have timeouts. API keys are read from `.env` and are never
+  included in responses.
 - Invalid input returns HTTP 400, invalid locations return HTTP 400,
   configuration or insufficient station data returns HTTP 503, route service
   failures return HTTP 502, and unreachable trips return HTTP 422.
+- Live route testing requires working Nominatim and OpenRouteService
+  configuration. Unit tests mock these services; no API credentials or live
+  geocoding are needed to run tests.
 
 ## Tests and checks
 
@@ -198,8 +323,7 @@ python manage.py test
 python manage.py check
 ```
 
-The tests cover request validation, US-country verification, route failures and
-caching, missing station coordinates, fuel import and model constraints,
-multiple refuelling stops, purchase costs, and range limits. Actual station
-matching and successful stop optimization remain blocked on verified
-coordinates for the imported stations.
+The tests cover request validation, route geocoding and OpenRouteService
+failures/caching, mocked Geoapify results and rate limiting, station import and
+model constraints, verified-only route matching, multiple refuelling stops,
+purchase costs, and range limits. No tests make external API calls.

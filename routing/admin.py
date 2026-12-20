@@ -10,15 +10,17 @@ class FuelStationAdmin(admin.ModelAdmin):
         "truckstop_name",
         "city",
         "state",
+        "geocoding_status",
         "coordinates_verified",
     )
-    list_filter = ("state", "coordinates_verified")
+    list_filter = ("state", "geocoding_status", "coordinates_verified")
     search_fields = (
         "opis_truckstop_id",
         "truckstop_name",
         "address",
         "city",
         "coordinate_source",
+        "geocoding_place_id",
     )
 
 

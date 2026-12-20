@@ -32,6 +32,7 @@ class DatabaseFuelStationProvider:
         self, route: RouteResult
     ) -> Sequence[RouteFuelStation]:
         verified_stations = FuelStation.objects.filter(
+            geocoding_status=FuelStation.GeocodingStatus.VERIFIED,
             coordinates_verified=True,
             coordinate_source__gt="",
             latitude__isnull=False,
@@ -44,9 +45,8 @@ class DatabaseFuelStationProvider:
         )
         if not verified_stations.exists():
             raise StationCoordinatesUnavailableError(
-                "No fuel-station coordinates are verified. The assessment CSV "
-                "contains no coordinates; station locations must be verified "
-                "before route matching can run."
+                "No fuel-station coordinates are verified. Fuel recommendations "
+                "are withheld until station locations have been verified."
             )
 
         route_coordinates = route.geometry.get("coordinates")

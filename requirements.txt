@@ -2,3 +2,5 @@
 djangorestframework==3.18.3
 python-dotenv==1.2.4
 requests==2.34.2
+whitenoise==6.1.0
+dj-database-url==2.3.0
